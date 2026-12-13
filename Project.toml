@@ -8,10 +8,10 @@ CEnum = "fa961155-64e5-5f13-b03f-caf6b980ea82"
 libghostty_vt_jll = "4ca93f84-bb8a-5964-bd82-06337ce2c28e"
 
 [sources]
-libghostty_vt_jll = {path = "/Users/kc/.julia/dev/libghostty_vt_jll"}
+libghostty_vt_jll = {rev = "main", url = "https://github.com/JamesWrigley/libghostty_vt_jll.jl.git"}
 
 [compat]
-CEnum = "0.5"
+CEnum = "0.5, 1"
 julia = "1.10"
 libghostty_vt_jll = "1"
 

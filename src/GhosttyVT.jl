@@ -17,8 +17,9 @@ using .LibGhosttyVT: LibGhosttyVT
 const L = LibGhosttyVT
 
 export Terminal, Cell, Style, RGB, cursor, cursor_visible, mode, title, pwd, active_screen,
-       nrows, cells, format, encode, reset!,
-       on_write_pty!, on_bell!, on_title_changed!, on_semantic_prompt!
+       nrows, cells, format, encode, reset!, set_colors!,
+       encode_focus, encode_paste, mouse_tracking, encode_mouse, select!, clear_selection!, selected_text,
+       on_write_pty!, on_bell!, on_render_hold!, on_title_changed!, on_clipboard_write!, on_semantic_prompt!
 
 struct GhosttyError <: Exception
     func::Symbol
@@ -33,11 +34,18 @@ check(result, func::Symbol) = result == L.GHOSTTY_SUCCESS ? nothing : throw(Ghos
 ############
 
 """
-    Terminal(cols = 80, rows = 24; scrollback_bytes = typemax(Int), linefeed = false) <: IO
+    Terminal(cols = 80, rows = 24; scrollback_bytes = typemax(Int), scrollback_lines = typemax(Int),
+             linefeed = false, palette = nothing, foreground = nothing, background = nothing,
+             cursor_color = nothing) <: IO
 
 A terminal emulator. Write the output of a program to it with `write` or
-`print`; escape sequences are interpreted, not stored. Scrollback is unlimited
-by default.
+`print`; escape sequences are interpreted, not stored.
+
+Scrollback is unlimited by default. `scrollback_bytes` and `scrollback_lines`
+limit it, whichever is reached first; history is dropped a page (a few
+hundred KB) at a time, so slightly more is kept than asked for.
+
+The default colors can be set as described in [`set_colors!`](@ref).
 
 A terminal moves to the start of the next line only on `"\r\n"`, which a PTY
 produces from the program's `"\n"`. For output captured without a PTY, pass
@@ -52,25 +60,66 @@ mutable struct Terminal <: IO
     callback_error::Any
     key_encoder::L.GhosttyKeyEncoder
     key_event::L.GhosttyKeyEvent
+    mouse_encoder::L.GhosttyMouseEncoder
+    mouse_event::L.GhosttyMouseEvent
+    gesture::L.GhosttySelectionGesture
 end
 
 function Terminal(cols::Integer = 80, rows::Integer = 24; scrollback_bytes::Integer = typemax(Int),
-                  linefeed::Bool = false)
+                  scrollback_lines::Integer = typemax(Int), linefeed::Bool = false, palette = nothing,
+                  foreground = nothing, background = nothing, cursor_color = nothing)
     ptr = Ref{L.GhosttyTerminal}(C_NULL)
     check(L.ghostty_terminal_new(C_NULL, ptr, cols, rows), :ghostty_terminal_new)
-    t = Terminal(ptr[], Dict{Symbol, Any}(), nothing, C_NULL, C_NULL)
+    t = Terminal(ptr[], Dict{Symbol, Any}(), nothing, C_NULL, C_NULL, C_NULL, C_NULL, C_NULL)
     finalizer(close, t)
     setopt!(t, L.GHOSTTY_TERMINAL_OPT_USERDATA, pointer_from_objref(t))
-    setopt!(t, L.GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES, Ref{Csize_t}(min(scrollback_bytes, typemax(Csize_t))))
+    # typemax(Int) means no limit, which libghostty spells SIZE_MAX.
+    limit(n) = Ref{Csize_t}(n >= typemax(Int) ? typemax(Csize_t) : n)
+    setopt!(t, L.GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES, limit(scrollback_bytes))
+    setopt!(t, L.GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES, limit(scrollback_lines))
+    set_colors!(t; palette, foreground, background, cursor = cursor_color)
     linefeed && write(t, "\e[20h")
+    return t
+end
+
+ghostty_rgb(c) = L.GhosttyColorRgb(c.r, c.g, c.b)
+
+"""
+    set_colors!(t::Terminal; palette = nothing, foreground = nothing, background = nothing, cursor = nothing)
+
+Set the terminal's default colors, the ones used until the program changes
+them with escape sequences. `palette` is a vector of up to 256 [`RGB`](@ref)
+colors that replace the start of the built-in palette (so 16 colors replace
+just the ANSI colors); `foreground`, `background` and `cursor` are `RGB`s.
+Colors given as `nothing` are left unchanged.
+"""
+function set_colors!(t::Terminal; palette = nothing, foreground = nothing, background = nothing, cursor = nothing)
+    if !isnothing(palette)
+        if length(palette) > 256
+            throw(ArgumentError("a palette has at most 256 colors, got $(length(palette))"))
+        end
+        colors = collect(getdata(t, L.GHOSTTY_TERMINAL_DATA_COLOR_PALETTE_DEFAULT, NTuple{256, L.GhosttyColorRgb}))
+        colors[1:length(palette)] .= ghostty_rgb.(palette)
+        setopt!(t, L.GHOSTTY_TERMINAL_OPT_COLOR_PALETTE, Ref(NTuple{256, L.GhosttyColorRgb}(colors)))
+    end
+    for (color, opt) in ((foreground, L.GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND),
+                         (background, L.GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND),
+                         (cursor, L.GHOSTTY_TERMINAL_OPT_COLOR_CURSOR))
+        if !isnothing(color)
+            setopt!(t, opt, Ref(ghostty_rgb(color)))
+        end
+    end
     return t
 end
 
 function Base.close(t::Terminal)
     t.key_event == C_NULL || L.ghostty_key_event_free(t.key_event)
     t.key_encoder == C_NULL || L.ghostty_key_encoder_free(t.key_encoder)
+    t.mouse_event == C_NULL || L.ghostty_mouse_event_free(t.mouse_event)
+    t.mouse_encoder == C_NULL || L.ghostty_mouse_encoder_free(t.mouse_encoder)
+    t.gesture == C_NULL || L.ghostty_selection_gesture_free(t.gesture, t.ptr)
     t.ptr == C_NULL || L.ghostty_terminal_free(t.ptr)
-    t.ptr = t.key_event = t.key_encoder = C_NULL
+    t.ptr = t.key_event = t.key_encoder = t.mouse_event = t.mouse_encoder = t.gesture = C_NULL
     return nothing
 end
 Base.isopen(t::Terminal) = t.ptr != C_NULL
@@ -354,18 +403,22 @@ const FORMATS = (plain = L.GHOSTTY_FORMATTER_FORMAT_PLAIN, vt = L.GHOSTTY_FORMAT
                  html = L.GHOSTTY_FORMATTER_FORMAT_HTML)
 
 """
-    format(t::Terminal, as::Symbol = :plain; unwrap = false, trim = true, extras = true) -> String
+    format(t::Terminal, as::Symbol = :plain; unwrap = false, trim = true, extras = true, selection = false) -> String
 
 The screen including scrollback as `:plain` text, `:vt` (text with escape
 sequences that reproduce the styles) or `:html`. `unwrap` joins lines that
 were wrapped because they were too long; `trim` removes trailing spaces.
+
+With `selection = true` only the selected text is formatted (`""` if nothing
+is selected); see also [`selected_text`](@ref).
 
 With `extras = true`, `:vt` and `:html` output also carry terminal state such
 as the color palette, which for HTML is a `<style>` block defining
 `--vt-palette-0` to `--vt-palette-255` on `:root`. Pass `extras = false` when
 embedding the HTML in a page that defines those variables itself.
 """
-function format(t::Terminal, as::Symbol = :plain; unwrap::Bool = false, trim::Bool = true, extras::Bool = true)
+function format(t::Terminal, as::Symbol = :plain; unwrap::Bool = false, trim::Bool = true, extras::Bool = true,
+                selection::Bool = false)
     fmt = get(() -> throw(ArgumentError("format must be one of $(keys(FORMATS))")), FORMATS, as)
     f = Ref{L.GhosttyFormatter}(C_NULL)
     check(L.ghostty_formatter_terminal_new(C_NULL, f, handle(t)), :ghostty_formatter_terminal_new)
@@ -376,6 +429,15 @@ function format(t::Terminal, as::Symbol = :plain; unwrap::Bool = false, trim::Bo
         end
         extras || check(L.ghostty_formatter_set(f[], L.GHOSTTY_FORMATTER_OPT_EXTRAS, Ref{L.GhosttyFormatterExtras}(0)),
                         :ghostty_formatter_set)
+        if selection
+            sel = Ref{L.GhosttySelection}()
+            r = L.ghostty_terminal_get(handle(t), L.GHOSTTY_TERMINAL_DATA_SELECTION, sel)
+            if r == L.GHOSTTY_NO_VALUE
+                return ""
+            end
+            check(r, :ghostty_terminal_get)
+            check(L.ghostty_formatter_set(f[], L.GHOSTTY_FORMATTER_OPT_SELECTION, sel), :ghostty_formatter_set)
+        end
         ptr, len = Ref{Ptr{UInt8}}(C_NULL), Ref{Csize_t}(0)
         check(L.ghostty_formatter_format_alloc(f[], C_NULL, ptr, len), :ghostty_formatter_format_alloc)
         s = cstring(ptr[], len[])
@@ -417,7 +479,28 @@ function c_write_pty(::L.GhosttyTerminal, ud::Ptr{Cvoid}, data::Ptr{UInt8}, len:
     return nothing
 end
 c_bell(::L.GhosttyTerminal, ud::Ptr{Cvoid}) = (run_callback(terminal_from(ud), :bell); nothing)
+c_render_hold(::L.GhosttyTerminal, ud::Ptr{Cvoid}, held::Bool) = (run_callback(terminal_from(ud), :render_hold, held); nothing)
 c_title_changed(::L.GhosttyTerminal, ud::Ptr{Cvoid}) = (t = terminal_from(ud); run_callback(t, :title_changed, title(t)); nothing)
+
+const CLIPBOARD_LOCATIONS = Dict(L.GHOSTTY_CLIPBOARD_LOCATION_STANDARD => :standard,
+                                 L.GHOSTTY_CLIPBOARD_LOCATION_SELECTION => :selection,
+                                 L.GHOSTTY_CLIPBOARD_LOCATION_PRIMARY => :primary)
+
+# Passes the plain-text representation on, or "" to clear; other representations are refused.
+function c_clipboard_write(::L.GhosttyTerminal, ud::Ptr{Cvoid}, wptr::Ptr{L.GhosttyClipboardWrite})
+    w = unsafe_load(wptr)
+    contents = [unsafe_load(w.contents, i) for i in 1:w.contents_len]
+    i = findfirst(c -> startswith(cstring(c.mime.ptr, c.mime.len), "text/plain"), contents)
+    result = L.GHOSTTY_CLIPBOARD_WRITE_RESULT_UNSUPPORTED
+    if isempty(contents) || !isnothing(i)
+        text = isempty(contents) ? "" : cstring(contents[i].data.ptr, contents[i].data.len)
+        run_callback(terminal_from(ud), :clipboard_write, text, CLIPBOARD_LOCATIONS[w.location])
+        result = L.GHOSTTY_CLIPBOARD_WRITE_RESULT_SUCCESS
+    end
+    reply = Ref(L.GhosttyClipboardWriteReply(sizeof(L.GhosttyClipboardWriteReply), result, false))
+    @ccall $(w.reply)(wptr::Ptr{L.GhosttyClipboardWrite}, reply::Ref{L.GhosttyClipboardWriteReply})::Cvoid
+    return nothing
+end
 
 const SEMANTIC_KINDS = Dict(L.GHOSTTY_SEMANTIC_PROMPT_PROMPT_START => :prompt_start,
                             L.GHOSTTY_SEMANTIC_PROMPT_INPUT_START => :input_start,
@@ -463,12 +546,37 @@ on_bell!(f, t::Terminal) = set_callback!(t, :bell, L.GHOSTTY_TERMINAL_OPT_BELL, 
     @cfunction(c_bell, Cvoid, (L.GhosttyTerminal, Ptr{Cvoid})))
 
 """
+    on_render_hold!(f, t::Terminal)
+
+Call `f(held::Bool)` when the program asks the terminal to stop updating the
+screen (`held = true`) and when it allows updates again. Today this is driven
+by synchronized output (mode 2026): a renderer should keep showing the last
+frame during a hold, so that a screen the program redraws in pieces never
+appears half-drawn. Holds also end on a full reset or a resize. As a program
+may never end a hold, renderers usually give up waiting after a timeout.
+"""
+on_render_hold!(f, t::Terminal) = set_callback!(t, :render_hold, L.GHOSTTY_TERMINAL_OPT_RENDER_HOLD, f,
+    @cfunction(c_render_hold, Cvoid, (L.GhosttyTerminal, Ptr{Cvoid}, Bool)))
+
+"""
     on_title_changed!(f, t::Terminal)
 
 Call `f(title::String)` when the program sets the window title.
 """
 on_title_changed!(f, t::Terminal) = set_callback!(t, :title_changed, L.GHOSTTY_TERMINAL_OPT_TITLE_CHANGED, f,
     @cfunction(c_title_changed, Cvoid, (L.GhosttyTerminal, Ptr{Cvoid})))
+
+"""
+    on_clipboard_write!(f, t::Terminal)
+
+Call `f(text::String, location::Symbol)` when the program writes to the
+clipboard (OSC 52, OSC 1337 Copy or the kitty clipboard protocol), with
+`location` one of `:standard`, `:selection` and `:primary`. `text` is `""`
+when the program clears the clipboard. Only plain text is accepted. Reads are
+not supported. `f = nothing` removes it.
+"""
+on_clipboard_write!(f, t::Terminal) = set_callback!(t, :clipboard_write, L.GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE, f,
+    @cfunction(c_clipboard_write, Cvoid, (L.GhosttyTerminal, Ptr{Cvoid}, Ptr{L.GhosttyClipboardWrite})))
 
 """
     on_semantic_prompt!(f, t::Terminal)
@@ -494,11 +602,23 @@ function ghostty_key(key::Symbol)
     return getfield(L, name)::L.GhosttyKey
 end
 
+# Punctuation keys by the character they type unshifted on a US layout.
+const PUNCTUATION_KEYS = Dict(
+    '`' => L.GHOSTTY_KEY_BACKQUOTE, '\\' => L.GHOSTTY_KEY_BACKSLASH, '[' => L.GHOSTTY_KEY_BRACKET_LEFT,
+    ']' => L.GHOSTTY_KEY_BRACKET_RIGHT, ',' => L.GHOSTTY_KEY_COMMA, '=' => L.GHOSTTY_KEY_EQUAL,
+    '-' => L.GHOSTTY_KEY_MINUS, '.' => L.GHOSTTY_KEY_PERIOD, '\'' => L.GHOSTTY_KEY_QUOTE,
+    ';' => L.GHOSTTY_KEY_SEMICOLON, '/' => L.GHOSTTY_KEY_SLASH)
+
 function ghostty_key(c::Char)
-    'a' <= lowercase(c) <= 'z' && return ghostty_key(Symbol(lowercase(c)))
-    '0' <= c <= '9' && return ghostty_key(Symbol("digit_", c))
-    c == ' ' && return L.GHOSTTY_KEY_SPACE
-    return L.GHOSTTY_KEY_UNIDENTIFIED
+    if 'a' <= lowercase(c) <= 'z'
+        return ghostty_key(Symbol(lowercase(c)))
+    elseif '0' <= c <= '9'
+        return ghostty_key(Symbol("digit_", c))
+    elseif c == ' '
+        return L.GHOSTTY_KEY_SPACE
+    else
+        return get(PUNCTUATION_KEYS, c, L.GHOSTTY_KEY_UNIDENTIFIED)
+    end
 end
 
 const MODS = (shift = L.GHOSTTY_MODS_SHIFT, ctrl = L.GHOSTTY_MODS_CTRL, alt = L.GHOSTTY_MODS_ALT,
@@ -512,14 +632,23 @@ following its modes (application cursor keys, kitty keyboard flags, ...).
 `key` is a `Char` (`'a'`, `'Q'`, `'5'`, ...) or a `Symbol` naming a physical key
 (`:enter`, `:up`, `:tab`, `:backspace`, `:f5`, ...); `mods` holds any of
 `:shift`, `:ctrl`, `:alt` and `:super`; `action` is `:press`, `:repeat` or
-`:release`.
+`:release`. `consumed` holds the modifiers the keyboard layout already used to
+produce the character, e.g. `(:shift,)` for an `'A'` typed with shift.
 
 ```julia
 encode(t, :up)               # "\\e[A", or "\\eOA" in application cursor mode
 encode(t, 'c'; mods = (:ctrl,)) # "\\x03"
 ```
 """
-function encode(t::Terminal, key::Union{Char, Symbol}; mods = (), action::Symbol = :press)
+function ghostty_mods(mods)
+    m = L.GhosttyMods(0)
+    for mod in mods
+        m |= L.GhosttyMods(get(() -> throw(ArgumentError("unknown modifier $mod")), MODS, mod))
+    end
+    return m
+end
+
+function encode(t::Terminal, key::Union{Char, Symbol}; mods = (), consumed = (), action::Symbol = :press)
     if t.key_encoder == C_NULL
         enc, ev = Ref{L.GhosttyKeyEncoder}(C_NULL), Ref{L.GhosttyKeyEvent}(C_NULL)
         check(L.ghostty_key_encoder_new(C_NULL, enc), :ghostty_key_encoder_new)
@@ -532,16 +661,14 @@ function encode(t::Terminal, key::Union{Char, Symbol}; mods = (), action::Symbol
     # `:alt` means Alt on every platform, not a macOS Option key that produces text.
     check(L.ghostty_key_encoder_set(enc, L.GHOSTTY_KEY_ENCODER_OPT_MACOS_OPTION_AS_ALT, Ref(L.GHOSTTY_OPTION_AS_ALT_TRUE)),
           :ghostty_key_encoder_set)
-    m = L.GhosttyMods(0)
-    for mod in mods
-        m |= L.GhosttyMods(get(() -> throw(ArgumentError("unknown modifier $mod")), MODS, mod))
-    end
+    m = ghostty_mods(mods)
     act = action === :press ? L.GHOSTTY_KEY_ACTION_PRESS : action === :repeat ? L.GHOSTTY_KEY_ACTION_REPEAT :
           action === :release ? L.GHOSTTY_KEY_ACTION_RELEASE : throw(ArgumentError("unknown action $action"))
     text = key isa Char && !iscntrl(key) && :ctrl ∉ mods ? string(key) : ""
     check(L.ghostty_key_event_set_action(ev, act), :ghostty_key_event_set_action)
     check(L.ghostty_key_event_set_key(ev, ghostty_key(key)), :ghostty_key_event_set_key)
     check(L.ghostty_key_event_set_mods(ev, m), :ghostty_key_event_set_mods)
+    check(L.ghostty_key_event_set_consumed_mods(ev, ghostty_mods(consumed)), :ghostty_key_event_set_consumed_mods)
     check(L.ghostty_key_event_set_unshifted_codepoint(ev, key isa Char ? UInt32(lowercase(key)) : UInt32(0)),
           :ghostty_key_event_set_unshifted_codepoint)
     buf = Vector{UInt8}(undef, 64)
@@ -558,5 +685,210 @@ function encode(t::Terminal, key::Union{Char, Symbol}; mods = (), action::Symbol
     end
     return String(resize!(buf, n[]))
 end
+
+"""
+    encode_focus(t::Terminal, focused::Bool) -> String
+
+The bytes to send the program when the terminal gains or loses focus, or `""`
+if the program hasn't enabled focus reporting (mode 1004).
+"""
+function encode_focus(t::Terminal, focused::Bool)
+    if !mode(t, :focus_event)
+        return ""
+    end
+    buf = Vector{UInt8}(undef, 8)
+    n = Ref{Csize_t}(0)
+    check(L.ghostty_focus_encode(focused ? L.GHOSTTY_FOCUS_GAINED : L.GHOSTTY_FOCUS_LOST, buf, length(buf), n),
+          :ghostty_focus_encode)
+    return String(resize!(buf, n[]))
+end
+
+"""
+    encode_paste(t::Terminal, text::AbstractString) -> String
+
+The bytes to send the program for pasted `text`: framed as a bracketed paste
+if the program enabled it (mode 2004), and with characters that could break
+out of the paste replaced. Unbracketed text containing a newline runs
+commands as soon as it is pasted; check `GhosttyVT.paste_is_safe` first to
+ask the user.
+"""
+function encode_paste(t::Terminal, text::AbstractString)
+    data = Vector{UInt8}(text)
+    bracketed = mode(t, :bracketed_paste)
+    n = Ref{Csize_t}(0)
+    buf = Vector{UInt8}(undef, length(data) + 16)
+    r = GC.@preserve data L.ghostty_paste_encode(pointer(data), length(data), bracketed, buf, length(buf), n)
+    if r == L.GHOSTTY_OUT_OF_SPACE
+        resize!(buf, n[])
+        r = GC.@preserve data L.ghostty_paste_encode(pointer(data), length(data), bracketed, buf, length(buf), n)
+    end
+    check(r, :ghostty_paste_encode)
+    return String(resize!(buf, n[]))
+end
+
+"""
+    paste_is_safe(text::AbstractString) -> Bool
+
+Whether pasting `text` can't run commands, whatever the terminal's state:
+false if it contains a line break or the end of a bracketed paste.
+"""
+paste_is_safe(text::AbstractString) = L.ghostty_paste_is_safe(text, ncodeunits(text))
+
+#########
+# Mouse #
+#########
+
+"""
+    mouse_tracking(t::Terminal) -> Bool
+
+Whether the program asked for mouse events (any of the X10, normal, button or
+any-event tracking modes). If not, mouse input is the terminal's own, e.g.
+for selecting text.
+"""
+mouse_tracking(t::Terminal) = getdata(t, L.GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING, Bool)
+
+const MOUSE_BUTTONS = (left = L.GHOSTTY_MOUSE_BUTTON_LEFT, right = L.GHOSTTY_MOUSE_BUTTON_RIGHT,
+                       middle = L.GHOSTTY_MOUSE_BUTTON_MIDDLE, wheel_up = L.GHOSTTY_MOUSE_BUTTON_FOUR,
+                       wheel_down = L.GHOSTTY_MOUSE_BUTTON_FIVE, wheel_left = L.GHOSTTY_MOUSE_BUTTON_SIX,
+                       wheel_right = L.GHOSTTY_MOUSE_BUTTON_SEVEN)
+
+"""
+    encode_mouse(t::Terminal, action, button, x, y; cell_size, screen_size, mods = (), any_pressed = false) -> String
+
+The bytes a terminal in the state of `t` sends the program for a mouse event,
+following its tracking mode and format, or `""` if the program doesn't want
+this event. `action` is `:press`, `:release` or `:motion`; `button` is one of
+`:left`, `:right`, `:middle`, `:wheel_up`, `:wheel_down`, `:wheel_left` and
+`:wheel_right`, or `nothing` for motion without a button. A wheel step is a
+`:press` of a wheel button.
+
+`(x, y)` is the pointer position in pixels from the top-left corner of the
+grid, `cell_size` and `screen_size` are `(width, height)` in pixels.
+`any_pressed` says whether any button is held, which decides whether motion is
+reported in button-event tracking mode. Motion within the same cell is not
+reported again.
+"""
+function encode_mouse(t::Terminal, action::Symbol, button::Union{Symbol, Nothing}, x::Real, y::Real;
+                      cell_size, screen_size, mods = (), any_pressed::Bool = false)
+    if t.mouse_encoder == C_NULL
+        enc, ev = Ref{L.GhosttyMouseEncoder}(C_NULL), Ref{L.GhosttyMouseEvent}(C_NULL)
+        check(L.ghostty_mouse_encoder_new(C_NULL, enc), :ghostty_mouse_encoder_new)
+        t.mouse_encoder = enc[]
+        check(L.ghostty_mouse_event_new(C_NULL, ev), :ghostty_mouse_event_new)
+        t.mouse_event = ev[]
+        check(L.ghostty_mouse_encoder_set(t.mouse_encoder, L.GHOSTTY_MOUSE_ENCODER_OPT_TRACK_LAST_CELL, Ref(true)),
+              :ghostty_mouse_encoder_set)
+    end
+    enc, ev = t.mouse_encoder, t.mouse_event
+    check(L.ghostty_mouse_encoder_set_from_terminal(enc, handle(t)), :ghostty_mouse_encoder_set_from_terminal)
+    sz = Ref(L.GhosttyMouseEncoderSize(sizeof(L.GhosttyMouseEncoderSize), round(UInt32, screen_size[1]),
+                                       round(UInt32, screen_size[2]), round(UInt32, cell_size[1]),
+                                       round(UInt32, cell_size[2]), 0, 0, 0, 0))
+    check(L.ghostty_mouse_encoder_set(enc, L.GHOSTTY_MOUSE_ENCODER_OPT_SIZE, sz), :ghostty_mouse_encoder_set)
+    check(L.ghostty_mouse_encoder_set(enc, L.GHOSTTY_MOUSE_ENCODER_OPT_ANY_BUTTON_PRESSED, Ref(any_pressed)),
+          :ghostty_mouse_encoder_set)
+
+    act = action === :press ? L.GHOSTTY_MOUSE_ACTION_PRESS : action === :release ? L.GHOSTTY_MOUSE_ACTION_RELEASE :
+          action === :motion ? L.GHOSTTY_MOUSE_ACTION_MOTION : throw(ArgumentError("unknown action $action"))
+    check(L.ghostty_mouse_event_set_action(ev, act), :ghostty_mouse_event_set_action)
+    if isnothing(button)
+        check(L.ghostty_mouse_event_clear_button(ev), :ghostty_mouse_event_clear_button)
+    else
+        b = get(() -> throw(ArgumentError("unknown button $button")), MOUSE_BUTTONS, button)
+        check(L.ghostty_mouse_event_set_button(ev, b), :ghostty_mouse_event_set_button)
+    end
+    check(L.ghostty_mouse_event_set_mods(ev, ghostty_mods(mods)), :ghostty_mouse_event_set_mods)
+    check(L.ghostty_mouse_event_set_position(ev, L.GhosttyMousePosition(x, y)), :ghostty_mouse_event_set_position)
+
+    buf = Vector{UInt8}(undef, 64)
+    n = Ref{Csize_t}(0)
+    check(L.ghostty_mouse_encoder_encode(enc, ev, buf, length(buf), n), :ghostty_mouse_encoder_encode)
+    return String(resize!(buf, n[]))
+end
+
+#############
+# Selection #
+#############
+
+const GESTURE_EVENTS = (press = L.GHOSTTY_SELECTION_GESTURE_EVENT_TYPE_PRESS,
+                        release = L.GHOSTTY_SELECTION_GESTURE_EVENT_TYPE_RELEASE,
+                        drag = L.GHOSTTY_SELECTION_GESTURE_EVENT_TYPE_DRAG)
+
+"""
+    select!(t::Terminal, event, row, col; x, y, cell_width, screen_height, time = time_ns(), rectangle = false)
+
+Feed a mouse event to the terminal's selection gesture, which turns presses,
+drags and releases into a selection the way Ghostty does: a drag selects
+cells, a double click words and a triple click lines. `event` is `:press`,
+`:drag` or `:release`; `(row, col)` is the 1-based cell under the pointer in
+the viewport (what is on screen, including scrollback), and `(x, y)` its
+position in pixels from the top-left corner of the grid. `cell_width` and the
+grid's `screen_height` (in pixels) decide which half of a cell a drag ends in
+and whether it left the grid. Presses less than `repeat_interval` apart (both
+in nanoseconds, like `time`) and within a cell's width of each other count as
+a double or triple click.
+
+The selection is installed in the terminal, so the render state reports it per
+row, and [`selected_text`](@ref) returns its text. A press that starts a new
+selection clears the old one.
+"""
+function select!(t::Terminal, event::Symbol, row::Integer, col::Integer; x::Real, y::Real, cell_width::Real,
+                 screen_height::Real, time::Integer = Base.time_ns(), repeat_interval::Integer = 500_000_000,
+                 rectangle::Bool = false)
+    if t.gesture == C_NULL
+        g = Ref{L.GhosttySelectionGesture}(C_NULL)
+        check(L.ghostty_selection_gesture_new(C_NULL, g), :ghostty_selection_gesture_new)
+        t.gesture = g[]
+    end
+    type = get(() -> throw(ArgumentError("unknown selection event $event")), GESTURE_EVENTS, event)
+    ev = Ref{L.GhosttySelectionGestureEvent}(C_NULL)
+    check(L.ghostty_selection_gesture_event_new(C_NULL, ev, type), :ghostty_selection_gesture_event_new)
+    try
+        ref = gridref(t, L.GHOSTTY_POINT_TAG_VIEWPORT, row, col)
+        set(opt, value) = check(L.ghostty_selection_gesture_event_set(ev[], opt, value),
+                                :ghostty_selection_gesture_event_set)
+        set(L.GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REF, ref)
+        if event != :release
+            set(L.GHOSTTY_SELECTION_GESTURE_EVENT_OPT_POSITION, Ref(L.GhosttySurfacePosition(x, y)))
+        end
+        if event == :press
+            set(L.GHOSTTY_SELECTION_GESTURE_EVENT_OPT_TIME_NS, Ref{UInt64}(time))
+            set(L.GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REPEAT_INTERVAL_NS, Ref{UInt64}(repeat_interval))
+            set(L.GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REPEAT_DISTANCE, Ref{Cdouble}(cell_width))
+        elseif event == :drag
+            geometry = L.GhosttySelectionGestureGeometry(size(t)[2], max(1, round(UInt32, cell_width)), 0,
+                                                         max(1, round(UInt32, screen_height)))
+            set(L.GHOSTTY_SELECTION_GESTURE_EVENT_OPT_GEOMETRY, Ref(geometry))
+            set(L.GHOSTTY_SELECTION_GESTURE_EVENT_OPT_RECTANGLE, Ref(rectangle))
+        end
+        sel = Ref{L.GhosttySelection}()
+        r = L.ghostty_selection_gesture_event(t.gesture, handle(t), ev[], sel)
+        if r == L.GHOSTTY_SUCCESS
+            setopt!(t, L.GHOSTTY_TERMINAL_OPT_SELECTION, sel)
+        elseif r == L.GHOSTTY_NO_VALUE
+            if event == :press
+                clear_selection!(t)
+            end
+        else
+            check(r, :ghostty_selection_gesture_event)
+        end
+    finally
+        L.ghostty_selection_gesture_event_free(ev[])
+    end
+    return t
+end
+
+"""
+    clear_selection!(t::Terminal)
+"""
+clear_selection!(t::Terminal) = (setopt!(t, L.GHOSTTY_TERMINAL_OPT_SELECTION, C_NULL); t)
+
+"""
+    selected_text(t::Terminal) -> String
+
+The selected text as Ghostty copies it to the clipboard (unwrapped, trailing
+spaces trimmed), or `""` if nothing is selected.
+"""
+selected_text(t::Terminal) = format(t; selection = true, unwrap = true, trim = true)
 
 end # module
